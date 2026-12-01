@@ -27,6 +27,7 @@ keywords = ["Gitlab CI", "submodules", "merge request", "discussion", "resolved"
 requires-python = ">=3.9"
 dependencies = [
     "python-gitlab>=3.7.0",
+    "requests>=2.25.0",
     "python-decouple>=3.4,<4.0",
     "mako>=1.1.2,<2.0",
     "rich>=14.2.0,<15.0"
