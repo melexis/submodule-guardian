@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import subprocess
+import time
 from posixpath import normpath, join
 from pathlib import Path
 from typing import Optional, List
@@ -33,6 +34,7 @@ from gitlab import Gitlab
 from gitlab.exceptions import GitlabUpdateError
 from gitlab.v4.objects import Project
 from mako.template import Template
+import requests
 
 from ._version import __version__
 
@@ -43,6 +45,55 @@ custom_theme = Theme({
     "danger": "bold red"
 })
 console = Console(theme=custom_theme)
+
+RATE_LIMIT_STATUS = 429
+MAX_RATE_LIMIT_WAIT = 180
+DEFAULT_RATE_LIMIT_WAIT = 30
+
+
+class RateLimitedSession(requests.Session):
+    """
+    HTTP session that waits for a GitLab rate limit for a bounded time and logs every wait.
+
+    GitLab answers HTTP 429 with a Retry-After of up to an hour once the account behind the token is over its
+    quota. python-gitlab sleeps for that time without logging anything, and offers no setting on the client to
+    change it, only arguments on every single request. This session therefore handles the answer itself, so
+    python-gitlab never sees it.
+    """
+
+    def __init__(self, max_total_wait: int = MAX_RATE_LIMIT_WAIT):
+        super().__init__()
+        self.max_total_wait = max_total_wait
+        self.total_wait = 0
+
+    def request(self, method, url, *args, **kwargs):
+        """Send the request again after the time GitLab asks for, as long as the total wait allows.
+
+        Raises:
+            SystemExit: GitLab asks to wait longer than what is left of the total wait.
+        """
+        while True:
+            response = super().request(method, url, *args, **kwargs)
+            if response.status_code != RATE_LIMIT_STATUS:
+                return response
+
+            retry_after = response.headers.get('Retry-After')
+            try:
+                wait = max(1, int(retry_after))
+            except (TypeError, ValueError):
+                wait = DEFAULT_RATE_LIMIT_WAIT
+            response.close()
+            what = (f"GitLab rate limit reached (HTTP {RATE_LIMIT_STATUS}) on {str(method).upper()} "
+                    f"{str(url).split('?', maxsplit=1)[0]}: Retry-After is {retry_after!r}")
+            if self.total_wait + wait > self.max_total_wait:
+                logger.error(f"{what}, which is more than the {self.max_total_wait - self.total_wait} s left of the "
+                             f"{self.max_total_wait} s submodule-guardian waits in total ({self.total_wait} s waited "
+                             f"so far). Giving up.")
+                raise SystemExit(1)
+            logger.warning(f"{what}. Waiting {wait} s before the next attempt ({self.total_wait} s of at most "
+                           f"{self.max_total_wait} s waited so far).")
+            time.sleep(wait)
+            self.total_wait += wait
 
 
 @dataclass
@@ -190,7 +241,7 @@ class SubmoduleGuardian:
         gitlab_url = config('CI_SERVER_HOST', default='https://gitlab.melexis.com')
         if gitlab_url and not gitlab_url.startswith('https://'):
             gitlab_url = 'https://' + gitlab_url
-        self.gitlab = Gitlab(gitlab_url, private_token=self._private_token)
+        self.gitlab = Gitlab(gitlab_url, private_token=self._private_token, session=RateLimitedSession())
         self.gitlab.auth()
 
     def check_submodules(self, submodules_to_check: List[Submodule]) -> List[str]:

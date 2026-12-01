@@ -142,7 +142,12 @@ Exit codes:
   attention, since the finding is carried by the unresolved discussion instead.
 - ``1``: a submodule is in a warning or error state and ``--fail-pipeline`` was given, or the tool
   could not run at all (no ``PRIVATE_TOKEN``, no project identifier, no merge request or branch,
-  ``--fix`` outside dry-run mode, or an unexpected error).
+  ``--fix`` outside dry-run mode, a GitLab rate limit that lasts too long, or an unexpected error).
+
+When GitLab answers ``429 Too Many Requests``, the tool waits for the time GitLab asks for in the
+``Retry-After`` header and logs each wait as a warning. Once the waits of a run would add up to more
+than 180 seconds, it logs an error that names the rate limit and the ``Retry-After`` value, and stops
+with exit code ``1``.
 
 
 Local Usage Example

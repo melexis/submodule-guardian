@@ -1,4 +1,5 @@
 import argparse
+import io
 import logging
 import sys
 import unittest
@@ -6,9 +7,12 @@ from unittest.mock import MagicMock, patch
 import subprocess
 import os
 
+from gitlab import Gitlab
 from gitlab.exceptions import GitlabUpdateError
+import requests
 
-from mlx.submodule_guardian.submodule_guardian import SubmoduleGuardian, Submodule, main, get_current_branch
+from mlx.submodule_guardian.submodule_guardian import (
+    DEFAULT_RATE_LIMIT_WAIT, RateLimitedSession, SubmoduleGuardian, Submodule, main, get_current_branch)
 
 
 def setUpModule():
@@ -1224,6 +1228,98 @@ class ParseArgsTest(unittest.TestCase):
             self.assertEqual(args.branch, 'main')
             self.assertTrue(args.verbose)
             self.assertTrue(args.debug)
+
+
+def gitlab_answer(status, headers=None, body=b'{"id": 1, "name": "demo"}'):
+    """Build an answer of GitLab by hand, so that no request leaves the machine."""
+    answer = requests.Response()
+    answer.status_code = status
+    answer.headers['Content-Type'] = 'application/json'
+    answer.headers.update(headers or {})
+    answer.raw = io.BytesIO(body)
+    return answer
+
+
+def rate_limited(retry_after=None):
+    """Build the HTTP 429 answer of GitLab, with the given Retry-After header."""
+    headers = {} if retry_after is None else {'Retry-After': retry_after}
+    return gitlab_answer(429, headers, b'Retry later')
+
+
+class RateLimitTest(unittest.TestCase):
+    """GitLab answers HTTP 429: the real python-gitlab client runs, only the network and the clock are mocked."""
+
+    def setUp(self):
+        sleep_patch = patch('time.sleep')
+        self.mock_sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
+    def _get_project(self, answers, session=None):
+        """Fetch a project through python-gitlab while GitLab gives the listed answers."""
+        client = Gitlab('https://gitlab.example.com', private_token='dummy_token',
+                        session=session or RateLimitedSession())
+        with patch.object(requests.Session, 'request', side_effect=answers) as mock_request:
+            return client.projects.get(1), mock_request
+
+    def test_main_gives_up_when_retry_after_exceeds_the_total_wait(self):
+        """The tool stops with exit code 1 and one error, without waiting, on a Retry-After of an hour."""
+        with patch('sys.argv', ['submodule-guardian', '-p', 'some/project', '-m', '1']), \
+             patch('mlx.submodule_guardian.submodule_guardian.config') as mock_config, \
+             patch.object(requests.Session, 'request', side_effect=[rate_limited('3600')]) as mock_request, \
+             self.assertLogs('submodule-guardian', level='WARNING') as logs, \
+             self.assertRaises(SystemExit) as raised:
+            mock_config.side_effect = (lambda key, default=None: 'dummy_token' if key == 'PRIVATE_TOKEN'
+                                       else 'gitlab.example.com')
+            main()
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(mock_request.call_count, 1)
+        self.mock_sleep.assert_not_called()
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            ["GitLab rate limit reached (HTTP 429) on GET https://gitlab.example.com/api/v4/user: Retry-After is "
+             "'3600', which is more than the 180 s left of the 180 s submodule-guardian waits in total (0 s waited "
+             "so far). Giving up."])
+        self.assertEqual(logs.records[0].levelno, logging.ERROR)
+
+    def test_waits_as_long_as_gitlab_asks_and_logs_each_wait(self):
+        """A rate limit that fits in the total wait is waited for, and every wait is logged as a warning."""
+        with self.assertLogs('submodule-guardian', level='WARNING') as logs:
+            project, mock_request = self._get_project([rate_limited('20'), rate_limited('30'), gitlab_answer(200)])
+
+        self.assertEqual(project.name, 'demo')
+        self.assertEqual(mock_request.call_count, 3)
+        self.assertEqual([call.args for call in self.mock_sleep.call_args_list], [(20,), (30,)])
+        self.assertEqual(
+            [(record.levelno, record.getMessage()) for record in logs.records],
+            [(logging.WARNING, "GitLab rate limit reached (HTTP 429) on GET "
+                               "https://gitlab.example.com/api/v4/projects/1: Retry-After is '20'. Waiting 20 s "
+                               "before the next attempt (0 s of at most 180 s waited so far)."),
+             (logging.WARNING, "GitLab rate limit reached (HTTP 429) on GET "
+                               "https://gitlab.example.com/api/v4/projects/1: Retry-After is '30'. Waiting 30 s "
+                               "before the next attempt (20 s of at most 180 s waited so far).")])
+
+    def test_total_wait_is_bounded_over_all_requests(self):
+        """The waits of earlier requests count: the second rate limit no longer fits and ends the run."""
+        session = RateLimitedSession()
+        with self.assertLogs('submodule-guardian', level='WARNING'):
+            self._get_project([rate_limited('100'), gitlab_answer(200)], session)
+        with self.assertLogs('submodule-guardian', level='ERROR') as logs, self.assertRaises(SystemExit) as raised:
+            self._get_project([rate_limited('100')], session)
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual([call.args for call in self.mock_sleep.call_args_list], [(100,)])
+        self.assertIn("more than the 80 s left of the 180 s submodule-guardian waits in total (100 s waited so far)",
+                      logs.records[0].getMessage())
+
+    def test_waits_a_default_time_without_usable_retry_after(self):
+        """A missing or unreadable Retry-After header leads to a short default wait."""
+        for retry_after in (None, 'soon'):
+            with self.subTest(retry_after=retry_after):
+                self.mock_sleep.reset_mock()
+                with self.assertLogs('submodule-guardian', level='WARNING'):
+                    self._get_project([rate_limited(retry_after), gitlab_answer(200)])
+                self.mock_sleep.assert_called_once_with(DEFAULT_RATE_LIMIT_WAIT)
 
 
 if __name__ == '__main__':
