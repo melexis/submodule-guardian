@@ -6,13 +6,15 @@ import unittest
 from unittest.mock import MagicMock, patch
 import subprocess
 import os
+import tempfile
 
 from gitlab import Gitlab
 from gitlab.exceptions import GitlabUpdateError
 import requests
 
 from mlx.submodule_guardian.submodule_guardian import (
-    DEFAULT_RATE_LIMIT_WAIT, RateLimitedSession, SubmoduleGuardian, Submodule, main, get_current_branch)
+    DEFAULT_RATE_LIMIT_WAIT, LocalSubmodule, RateLimitedSession, SubmoduleGuardian, Submodule, main,
+    get_current_branch)
 
 
 def setUpModule():
@@ -45,7 +47,7 @@ class SubmoduleGuardianTest(unittest.TestCase):
 
         # Mock the submodule's GitLab project object, which is an attribute of the Submodule object
         self.mock_submodule.sub_project = MagicMock()
-        self.mock_submodule.sub_project.default_branch = 'main'
+        self.mock_submodule.default_branch = 'main'
         self.mock_submodule.sub_project.http_url_to_repo = self.mock_submodule.url
 
         # Mock latest tag for relevant tests
@@ -178,7 +180,7 @@ class SubmoduleGuardianTest(unittest.TestCase):
         """Test that _fix_submodule calls the correct git commands."""
         guardian = self._create_guardian(fix=True)
         path = self.mock_submodule.path_in_project
-        default_branch = self.mock_submodule.sub_project.default_branch
+        default_branch = self.mock_submodule.default_branch
 
         # Test fixing to default branch
         guardian._fix_submodule(self.mock_submodule, 'default_branch')
@@ -203,14 +205,14 @@ class SubmoduleGuardianTest(unittest.TestCase):
     def test_format_status_no_default_branch(self):
         """Test status when the default branch cannot be determined."""
         guardian = self._create_guardian()
-        self.mock_submodule.sub_project.default_branch = None  # Simulate no default branch
+        self.mock_submodule.default_branch = None  # Simulate no default branch
 
         status = guardian._format_submodule_status(self.mock_submodule)
         self.assertIn(":warning:", status)
         self.assertIn("Could not determine default branch", status)
 
         # Reset for other tests
-        self.mock_submodule.sub_project.default_branch = 'main'
+        self.mock_submodule.default_branch = 'main'
 
     # --- Report Scenarios ---
 
@@ -450,7 +452,7 @@ class MainAndHelperFunctionTest(unittest.TestCase):
         mock_parse_args.return_value = argparse.Namespace(
             project=None, mr_iid=None, branch=None, fail_pipeline=True,
             always_check=True, allow_tags=False, only_latest_tag=True, fix=False,
-            verbose=True, debug=False, post_discussion=True
+            verbose=True, debug=False, post_discussion=True, local_clones=False
         )
         mock_getenv.side_effect = lambda key, default=None: {
             'CI_PROJECT_PATH': 'group/project',
@@ -474,7 +476,8 @@ class MainAndHelperFunctionTest(unittest.TestCase):
             mr_iid='123',
             fix=False,
             branch='feature-branch',
-            post_discussion=True
+            post_discussion=True,
+            local_clones=False
         )
         mock_guardian_cls.return_value.run.assert_called_once()
 
@@ -487,7 +490,7 @@ class MainAndHelperFunctionTest(unittest.TestCase):
         mock_parse_args.return_value = argparse.Namespace(
             project='group/project', mr_iid='123', branch=None, fail_pipeline=False,
             always_check=True, allow_tags=True, only_latest_tag=True, fix=True,
-            verbose=False, debug=False, post_discussion=True
+            verbose=False, debug=False, post_discussion=True, local_clones=False
         )
         # Simulate a local run (no CI variables)
         mock_getenv.side_effect = lambda key, default=None: {
@@ -507,7 +510,8 @@ class MainAndHelperFunctionTest(unittest.TestCase):
             mr_iid='123',
             fix=True,  # Should be passed as True
             branch='my-branch',
-            post_discussion=True
+            post_discussion=True,
+            local_clones=False
         )
         mock_guardian_cls.return_value.run.assert_called_once()
 
@@ -560,7 +564,7 @@ class MainAndHelperFunctionTest(unittest.TestCase):
         mock_parse_args.return_value = argparse.Namespace(
             project='p', mr_iid='1', branch='b', fail_pipeline=False,
             always_check=False, allow_tags=False, only_latest_tag=False, fix=False,
-            verbose=False, debug=True, post_discussion=True
+            verbose=False, debug=True, post_discussion=True, local_clones=False
         )
         # Mock os.getenv to return necessary values for the guardian constructor
         with patch.dict(os.environ, {
@@ -712,7 +716,7 @@ class SubmoduleTest(unittest.TestCase):
 
         latest_tag = submodule.latest_tag
         self.assertEqual(latest_tag, mock_tag)
-        self.mock_sub_project.tags.list.assert_called_once_with(page=1, per_page=1)
+        self.mock_sub_project.tags.list.assert_called_once_with(page=1, per_page=100)
 
     def test_latest_tag_property_no_tags(self):
         """Test latest_tag property when no tags exist."""
@@ -885,6 +889,202 @@ class SubmoduleTest(unittest.TestCase):
 
         result = submodule.is_on_default_branch()
         self.assertFalse(result)
+
+    def test_questions_about_tags_share_one_request(self):
+        """Test that the latest tag and the tag of the commit are answered from one page of tags."""
+        mock_tag = MagicMock()
+        mock_tag.name = 'v1.0.0'
+        mock_tag.commit = {'id': 'commit_123'}
+        self.mock_sub_project.tags.list.return_value = [mock_tag]
+
+        submodule = Submodule(
+            sub_project=self.mock_sub_project,
+            commit_id='commit_123',
+            path_in_project='path/to/sub'
+        )
+
+        self.assertEqual(submodule.is_on_tag(), 'v1.0.0')
+        self.assertTrue(submodule.is_on_latest_tag())
+        self.assertEqual(submodule.latest_tag.name, 'v1.0.0')
+        self.mock_sub_project.tags.list.assert_called_once_with(page=1, per_page=100)
+
+    def test_is_on_tag_among_the_newest_tags_takes_one_request(self):
+        """Test is_on_tag when the first page of tags is full and holds the tag of the commit."""
+        newest_tags = [MagicMock(commit={'id': f'other_commit_{number}'}) for number in range(100)]
+        newest_tags[99].commit = {'id': 'commit_123'}
+        newest_tags[99].name = 'v0.2.0'
+        self.mock_sub_project.tags.list.return_value = newest_tags
+
+        submodule = Submodule(
+            sub_project=self.mock_sub_project,
+            commit_id='commit_123',
+            path_in_project='path/to/sub'
+        )
+
+        self.assertEqual(submodule.is_on_tag(), 'v0.2.0')
+        self.mock_sub_project.tags.list.assert_called_once_with(page=1, per_page=100)
+
+    def test_is_on_tag_requests_a_further_page_only_after_a_full_one(self):
+        """Test is_on_tag when the tag of the commit is not among the newest 100 tags."""
+        newest_tags = [MagicMock(commit={'id': f'other_commit_{number}'}) for number in range(100)]
+        old_tag = MagicMock(commit={'id': 'commit_123'})
+        old_tag.name = 'v0.1.0'
+        self.mock_sub_project.tags.list.side_effect = [newest_tags, iter([old_tag])]
+
+        submodule = Submodule(
+            sub_project=self.mock_sub_project,
+            commit_id='commit_123',
+            path_in_project='path/to/sub'
+        )
+
+        self.assertEqual(submodule.is_on_tag(), 'v0.1.0')
+        self.assertEqual(self.mock_sub_project.tags.list.call_args_list,
+                         [unittest.mock.call(page=1, per_page=100),
+                          unittest.mock.call(page=2, per_page=100, iterator=True)])
+
+    def test_branches_are_requested_once(self):
+        """Test that the branches of the commit are requested once, however often they are read."""
+        self.mock_sub_project.commits.get.return_value.refs.return_value = [{'name': 'main'}]
+
+        submodule = Submodule(
+            sub_project=self.mock_sub_project,
+            commit_id='commit_123',
+            path_in_project='path/to/sub'
+        )
+
+        self.assertEqual(submodule.branches, ['main'])
+        self.assertTrue(submodule.is_on_default_branch())
+        self.mock_sub_project.commits.get.assert_called_once_with('commit_123')
+
+
+def git(directory, *args, date=None):
+    """str: Output of a git command; a commit or tag that it creates gets the given date."""
+    env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')
+    if date:
+        env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+    return subprocess.run(['git', '-C', directory, *args], check=True, capture_output=True, text=True,
+                          env=env).stdout.strip()
+
+
+# --- LocalSubmodule Class Tests ---
+class LocalSubmoduleTest(unittest.TestCase):
+    """Checks submodules with git, in clones of a small repository that is built for these tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.directory.cleanup)
+        cls.remote = os.path.join(cls.directory.name, 'remote')
+        os.mkdir(cls.remote)
+        git(cls.remote, 'init', '-q', '-b', 'main')
+        cls.commits = {}
+        for month, name in enumerate(('older tag', 'latest tag', 'behind', 'tip'), start=1):
+            git(cls.remote, 'commit', '-q', '--allow-empty', '-m', name, date=f'2026-{month:02}-01T10:00:00+00:00')
+            cls.commits[name] = git(cls.remote, 'rev-parse', 'HEAD')
+        # The latest tag is the one that was created last, not the one with the highest version.
+        git(cls.remote, 'tag', 'v2.0.0', cls.commits['older tag'])
+        git(cls.remote, 'tag', '-a', '-m', 'maintenance release', 'v1.5.0', cls.commits['latest tag'],
+            date='2026-02-02T10:00:00+00:00')
+        git(cls.remote, 'checkout', '-q', '-b', 'feature', cls.commits['older tag'])
+        git(cls.remote, 'commit', '-q', '--allow-empty', '-m', 'feature', date='2026-01-15T10:00:00+00:00')
+        cls.commits['feature'] = git(cls.remote, 'rev-parse', 'HEAD')
+        git(cls.remote, 'checkout', '-q', 'main')
+
+        cls.superproject = os.path.join(cls.directory.name, 'superproject')
+        os.mkdir(cls.superproject)
+        git(cls.superproject, 'init', '-q', '-b', 'main')
+        for path in ('libs/sub', 'libs/shallow', 'libs/missing'):
+            git(cls.superproject, 'update-index', '--add', '--cacheinfo', f"160000,{cls.commits['latest tag']},{path}")
+        git(cls.superproject, 'commit', '-q', '-m', 'add submodules')
+        cls.clone = os.path.join(cls.superproject, 'libs', 'sub')
+        subprocess.run(['git', 'clone', '-q', cls.remote, cls.clone], check=True, capture_output=True)
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', f'file://{cls.remote}',
+                        os.path.join(cls.superproject, 'libs', 'shallow')], check=True, capture_output=True)
+
+    def submodule(self, commit, path=None):
+        """LocalSubmodule: The clone, or the repository at the given path, pinned to the named commit."""
+        return LocalSubmodule(commit_id=self.commits[commit], path_in_project=path or self.clone,
+                              url='https://gitlab.example.com/group/sub.git')
+
+    def from_gitmodules(self, path, url='../sub.git'):
+        """LocalSubmodule: The submodule at the path of the superproject, created from inside the superproject."""
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.superproject)
+        gl = MagicMock(url='https://gitlab.example.com')
+        project = MagicMock(path_with_namespace='group/project')
+        return LocalSubmodule.from_gitmodules(gl, project, path, url)
+
+    def test_on_latest_tag(self):
+        submodule = self.submodule('latest tag')
+        self.assertEqual(submodule.is_on_tag(), 'v1.5.0')
+        self.assertTrue(submodule.is_on_latest_tag())
+        self.assertEqual(submodule.latest_tag.name, 'v1.5.0')
+
+    def test_on_older_tag(self):
+        submodule = self.submodule('older tag')
+        self.assertEqual(submodule.is_on_tag(), 'v2.0.0')
+        self.assertFalse(submodule.is_on_latest_tag())
+
+    def test_on_latest_commit_of_default_branch(self):
+        submodule = self.submodule('tip')
+        self.assertIsNone(submodule.is_on_tag())
+        self.assertEqual(submodule.default_branch, 'main')
+        self.assertTrue(submodule.is_latest_default_branch())
+
+    def test_behind_default_branch(self):
+        submodule = self.submodule('behind')
+        self.assertIsNone(submodule.is_on_tag())
+        self.assertFalse(submodule.is_latest_default_branch())
+        self.assertTrue(submodule.is_on_default_branch())
+        self.assertEqual(submodule.branches, ['main'])
+
+    def test_on_another_branch(self):
+        submodule = self.submodule('feature')
+        self.assertFalse(submodule.is_on_default_branch())
+        self.assertEqual(submodule.branches, ['feature'])
+
+    def test_repository_without_tags_and_remote(self):
+        submodule = LocalSubmodule(commit_id=git(self.superproject, 'rev-parse', 'HEAD'),
+                                   path_in_project=self.superproject, url='https://gitlab.example.com/group/sub.git')
+        self.assertIsNone(submodule.latest_tag)
+        self.assertIsNone(submodule.is_on_tag())
+        self.assertFalse(submodule.is_on_latest_tag())
+        self.assertIsNone(submodule.default_branch)
+
+    def test_from_gitmodules_reads_the_commit_of_the_working_tree(self):
+        submodule = self.from_gitmodules('libs/sub')
+        self.assertEqual(submodule.commit_id, self.commits['latest tag'])
+        self.assertEqual(submodule.url, 'https://gitlab.example.com/group/sub.git')
+        self.assertTrue(submodule.is_on_latest_tag())
+
+    def test_from_gitmodules_with_absolute_url(self):
+        submodule = self.from_gitmodules('libs/sub', 'git@other.example.com:team/sub.git')
+        self.assertEqual(submodule.url, 'https://other.example.com/team/sub.git')
+
+    def test_from_gitmodules_submodule_not_cloned(self):
+        with self.assertRaisesRegex(RuntimeError, 'not cloned'):
+            self.from_gitmodules('libs/missing')
+
+    def test_from_gitmodules_shallow_clone(self):
+        with self.assertRaisesRegex(RuntimeError, 'shallow'):
+            self.from_gitmodules('libs/shallow')
+
+    @patch('mlx.submodule_guardian.submodule_guardian.config',
+           side_effect=lambda key, default=None: 'dummy_token' if key == 'PRIVATE_TOKEN' else default)
+    @patch('mlx.submodule_guardian.submodule_guardian.Gitlab')
+    def test_status_report_of_local_submodules(self, _mock_gitlab, _mock_config):
+        """Test that the status report reads a local submodule the way it reads one from the API."""
+        guardian = SubmoduleGuardian(project_identifier='some/project', mr_iid='1', fail_pipeline=False,
+                                     always_check=True, dry_run=True, allow_tags=True, only_latest_tag=True,
+                                     post_discussion=False, fix=False, local_clones=True)
+
+        self.assertIn("is on tag `v2.0.0`, but a newer tag `v1.5.0` is available.",
+                      guardian._format_submodule_status(self.submodule('older tag')))
+        self.assertIn("is behind its latest default branch `main`.",
+                      guardian._format_submodule_status(self.submodule('behind')))
+        self.assertIn("(ref branch name(s): ['feature']), which is not the default branch `main`.",
+                      guardian._format_submodule_status(self.submodule('feature')))
 
 
 # --- Additional SubmoduleGuardian Tests ---
@@ -1111,6 +1311,27 @@ class SubmoduleGuardianAdditionalTest(unittest.TestCase):
         self.assertTrue(any("Successfully read .gitmodules file" in msg for msg in cm.output))
         self.assertTrue(any("Found submodule: path/to/sub1" in msg for msg in cm.output))
 
+    @patch('mlx.submodule_guardian.submodule_guardian.LocalSubmodule.from_gitmodules')
+    def test_read_gitmodules_local_clones(self, mock_from_gitmodules):
+        """Test that read_gitmodules with local clones reads the file of the working tree, not the one in GitLab."""
+        guardian = self._create_guardian()
+        guardian.local_clones = True
+        guardian.branch = None
+        previous_directory = os.getcwd()
+
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, '.gitmodules'), 'w', encoding='utf-8') as gitmodules:
+                gitmodules.write('[submodule "sub1"]\n\tpath = path/to/sub1\n\turl = ../sub1.git\n')
+            try:
+                os.chdir(directory)
+                guardian.read_gitmodules()
+            finally:
+                os.chdir(previous_directory)
+
+        mock_from_gitmodules.assert_called_once_with(guardian.gitlab, guardian.project, 'path/to/sub1', '../sub1.git')
+        guardian.project.files.get.assert_not_called()
+        self.assertEqual(guardian.submodules, [mock_from_gitmodules.return_value])
+
     @patch('mlx.submodule_guardian.submodule_guardian.configparser.ConfigParser')
     @patch('sys.exit')
     def test_read_gitmodules_exception(self, mock_sys_exit, mock_config_parser):
@@ -1140,7 +1361,7 @@ class SubmoduleGuardianAdditionalTest(unittest.TestCase):
         guardian.always_check = True
         mock_submodule = MagicMock()
         mock_submodule.path_in_project = 'path/to/sub'
-        mock_submodule.sub_project.default_branch = 'main'
+        mock_submodule.default_branch = 'main'
         mock_submodule.commit_id = 'commit_123'
         mock_commit = MagicMock()
         mock_commit.id = 'commit_123'
@@ -1196,6 +1417,7 @@ class ParseArgsTest(unittest.TestCase):
             '--verbose',
             '--fix',
             '--no-post-discussion',
+            '--local-clones',
             '--debug'
         ]
 
@@ -1214,6 +1436,7 @@ class ParseArgsTest(unittest.TestCase):
             self.assertTrue(args.fix)
             self.assertFalse(args.post_discussion)
             self.assertTrue(args.debug)
+            self.assertTrue(args.local_clones)
 
     def test_parse_args_short_options(self):
         """Test parse_args with short option names."""

@@ -23,7 +23,8 @@ Python script that checks the status of submodules in a GitLab merge request.
 A project that pins its submodules to a commit silently drifts away from them: a submodule stays
 behind its default branch, or on a tag nobody meant to freeze, and nothing in the merge request says
 so. Submodule Guardian makes that visible where the work happens. It inspects every submodule
-through the GitLab API and reports the outcome as a discussion thread on the merge request, resolved
+through the GitLab API, or with git in the clones of a working tree, and reports the outcome as a
+discussion thread on the merge request, resolved
 when everything is in a good state and unresolved when a submodule needs attention, so the reviewer
 sees it without having to check by hand. It can also fail the pipeline instead, or check out the
 submodules to the commit they should be on.
@@ -44,6 +45,8 @@ Features
     - Can be configured to allow submodules to be on tags.
     - Can be configured to only consider the latest tag as up-to-date.
 - **Clear Reporting**: Provides a concise status report.
+- **Local Clones**: With ``--local-clones`` the submodules are checked with git in the working tree, which takes
+  no request to GitLab per submodule and no access to their projects.
 - **Fix**: When ``--fix`` is used in dry run mode, the script attempts to automatically resolve submodule warnings by
   checking out submodules to their latest tag (if ``--allow-tags`` is enabled) or their remote default branch head.
 
@@ -88,7 +91,8 @@ Environment Variables
 ---------------------
 The following environment variables are required for authentication and GitLab instance configuration:
 
-- PRIVATE_TOKEN: Your GitLab private access token with api scope.
+- PRIVATE_TOKEN: Your GitLab private access token with api scope. It has to give access to the project and to
+  the projects of its submodules; with ``--local-clones`` access to the project itself is enough.
 - CI_SERVER_HOST: The hostname of your GitLab instance. Defaults to https://gitlab.melexis.com if not set.
 
 When running inside a GitLab CI pipeline, the script automatically detects CI variables like ``CI_PROJECT_PATH`` and ``CI_MERGE_REQUEST_IID``.
@@ -101,7 +105,8 @@ Command Line Reference
 
     submodule-guardian -h
     usage: submodule-guardian [-h] [--version] [-p PROJECT] [-m MR_IID] [-b BRANCH] [--fail-pipeline] [--always-check]
-                            [--allow-tags] [--no-post-discussion] [--only-latest-tag] [--fix] [-v] [-d]
+                            [--allow-tags] [--no-post-discussion] [--only-latest-tag] [--fix] [--local-clones]
+                            [-v] [-d]
 
     Check submodule status and report to a GitLab MR.
 
@@ -120,6 +125,8 @@ Command Line Reference
     --no-post-discussion  Do not post a discussion on the merge request.
     --only-latest-tag     If on tag, only consider the latest tag as up-to-date.
     --fix                 Automatically checkout submodules to fix warnings (e.g., to latest tag or branch head).
+    --local-clones        Check the submodules with git in their clones in the working tree, instead of through
+                            the GitLab API. The clones must hold the tags and branches of their remotes.
     -v, --verbose         Enable INFO level logging.
     -d, --debug           Enable DEBUG level logging.
 
@@ -148,6 +155,21 @@ When GitLab answers ``429 Too Many Requests``, the tool waits for the time GitLa
 ``Retry-After`` header and logs each wait as a warning. Once the waits of a run would add up to more
 than 180 seconds, it logs an error that names the rate limit and the ``Retry-After`` value, and stops
 with exit code ``1``.
+
+Checking Local Clones
+---------------------
+
+By default every question about a submodule is a request to the GitLab API, and the token has to be
+able to read the project of every submodule. With ``--local-clones`` the tool asks git instead, in
+the clones of the submodules in the working tree it is started in: the commit that the project pins,
+the tags on that commit, the latest tag, the default branch of the remote and the branches that hold
+the commit. The API is then only used for the merge request of the project itself, so a token of
+that project is enough.
+
+The answers are as recent as the clones. Each submodule has to be cloned with the tags and branches
+of its remote, as ``git submodule update --init --recursive`` does, and fetched recently enough to
+know the latest tag and the tip of the default branch. The tool stops with exit code ``1`` when a
+submodule is not cloned, or when its clone is shallow and so lacks them.
 
 
 Local Usage Example
