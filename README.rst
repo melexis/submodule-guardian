@@ -184,6 +184,16 @@ shallow and so lacks them. A clone is shallow when:
 An existing shallow clone of a submodule becomes a full one with
 ``git -C <path> fetch --unshallow --tags origin '+refs/heads/*:refs/remotes/origin/*'``.
 
+The tool does not fetch, and in a working tree that has been around for a while the clones of the
+submodules are often out of date. Then a submodule that is behind its default branch is reported as
+up to date, and a submodule on a newer tag as not on a tag. Fetch the tags and branches of all
+submodules before a local run:
+
+.. code-block:: bash
+
+    git submodule foreach --recursive git fetch --tags origin
+    submodule-guardian -p some-project --always-check --local-clones
+
 
 Local Usage Example
 ===================
