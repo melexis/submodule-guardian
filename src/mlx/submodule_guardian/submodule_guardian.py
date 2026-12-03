@@ -16,6 +16,7 @@ The script can be configured to:
 import configparser
 import argparse
 from dataclasses import dataclass
+from functools import cached_property
 import logging
 import os
 import re
@@ -24,7 +25,9 @@ import subprocess
 import time
 from posixpath import normpath, join
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, List
+from urllib.parse import urlsplit
 from rich.logging import RichHandler
 from rich.console import Console
 from rich.theme import Theme
@@ -49,6 +52,10 @@ console = Console(theme=custom_theme)
 RATE_LIMIT_STATUS = 429
 MAX_RATE_LIMIT_WAIT = 180
 DEFAULT_RATE_LIMIT_WAIT = 30
+TAGS_PER_PAGE = 100  # the largest page GitLab serves
+GIT_REPOSITORY_VARIABLES = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_SHALLOW_FILE', 'GIT_PREFIX',
+                            'GIT_IMPLICIT_WORK_TREE')
 
 
 class RateLimitedSession(requests.Session):
@@ -96,6 +103,56 @@ class RateLimitedSession(requests.Session):
             self.total_wait += wait
 
 
+def git_environment() -> dict:
+    """dict: The environment without the variables that point git at a repository, such as those of a git hook."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_REPOSITORY_VARIABLES}
+
+
+def _git(directory: str, *args: str) -> str:
+    """Runs git in the repository of the given directory.
+
+    Returns:
+        str: What the command printed, without surrounding whitespace.
+
+    Raises:
+        RuntimeError: The command failed; the message holds what git printed.
+    """
+    result = subprocess.run(['git', '-C', directory, *args], capture_output=True, text=True, env=git_environment())
+    if result.returncode:
+        raise RuntimeError(f"'git {' '.join(args)}' failed in '{directory}': {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def _resolve_url(url: str, parent_path: str):
+    """Resolves the URL of a submodule as written in .gitmodules.
+
+    Args:
+        url (str): The URL, absolute (HTTP(S), SSH or scp-like) or relative to the parent project.
+        parent_path (str): The path with namespace of the parent project.
+
+    Returns:
+        tuple: The domain, None for a relative URL, and the path with namespace of the project of the submodule.
+    """
+    rel_path = url[:-4] if url.endswith('.git') else url
+    url_match = (re.match(r'^(?:https?|ssh|git)://(?:[^@/]+@)?([\w.-]+)(?::\d+)?/(.+)', rel_path)
+                 or re.match(r'^[\w.-]+@([\w.-]+)[:/](.+)', rel_path))
+    if url_match:
+        return url_match.group(1), url_match.group(2).strip('/')
+    return None, normpath(join(parent_path, rel_path))
+
+
+def _web_root(url: str, domain: str) -> str:
+    """str: The scheme and host of an absolute submodule URL for a link, without user or password.
+
+    An HTTP(S) URL keeps its scheme and port. Any other URL, such as an SSH one, becomes HTTPS on the default port,
+    since its port does not tell the port of the web server.
+    """
+    parts = urlsplit(url)
+    if parts.scheme in ('http', 'https'):
+        return f"{parts.scheme}://{domain}{f':{parts.port}' if parts.port else ''}"
+    return f"https://{domain}"
+
+
 @dataclass
 class Submodule:
     sub_project: Project
@@ -105,40 +162,47 @@ class Submodule:
 
     @classmethod
     def from_gitmodules(cls, gl, project, branch, path_in_project, url) -> 'Submodule':
-        rel_path = url[:-4] if url.endswith('.git') else url
-        if url_match := re.match(r'^(?:https://|git@)([\w\.-]+)(?:\/|:)(.+)', rel_path):
-            domain = url_match.group(1)
-            path = url_match.group(2).rstrip('/')
-            if domain not in gl.url:
-                err = (f"Submodule {path_in_project} is skipped due to different domain ( {domain} ) than the project "
-                       f"( {gl.url} ).")
-                logger.error(err)
-                return cls(sub_project=None, commit_id=None, path_in_project=path_in_project, error=err)
-        else:
-            path = normpath(join(project.path_with_namespace, rel_path))
+        domain, path = _resolve_url(url, project.path_with_namespace)
+        if domain and domain not in gl.url:
+            err = (f"Submodule {path_in_project} is skipped due to different domain ( {domain} ) than the project "
+                   f"( {gl.url} ).")
+            logger.error(err)
+            return cls(sub_project=None, commit_id=None, path_in_project=path_in_project, error=err)
         sub_project = gl.projects.get(path)
         submodule_dir = project.files.get(path_in_project, ref=branch)
         commit_id = submodule_dir.blob_id
 
         return cls(sub_project=sub_project, commit_id=commit_id, path_in_project=path_in_project)
 
+    @cached_property
+    def _newest_tags(self):
+        """The newest tags of the sub-project, at most one page: one request answers most questions about tags."""
+        return self.sub_project.tags.list(page=1, per_page=TAGS_PER_PAGE)
+
+    def _tags(self):
+        """Yields the tags of the sub-project, newest first. A further page is only requested when it is reached."""
+        yield from self._newest_tags
+        if len(self._newest_tags) == TAGS_PER_PAGE:
+            yield from self.sub_project.tags.list(page=2, per_page=TAGS_PER_PAGE, iterator=True)
+
     @property
     def latest_tag(self):
-        tag_list = list(self.sub_project.tags.list(page=1, per_page=1))
-        if not tag_list:
-            return None
-        return tag_list[0]
+        return self._newest_tags[0] if self._newest_tags else None
 
     @property
     def url(self):
         return self.sub_project.http_url_to_repo
 
     @property
+    def default_branch(self):
+        return self.sub_project.default_branch
+
+    @cached_property
     def branches(self):
         return [ref['name'] for ref in self.sub_project.commits.get(self.commit_id).refs(type='branch')]
 
     def is_on_tag(self) -> Optional[str]:
-        for tag in self.sub_project.tags.list(iterator=True):
+        for tag in self._tags():
             if tag.commit['id'] == self.commit_id:
                 return tag.name
         return None
@@ -149,13 +213,76 @@ class Submodule:
         return self.latest_tag.commit['id'] == self.commit_id
 
     def is_latest_default_branch(self) -> bool:
-        default_branch = self.sub_project.default_branch
-        latest_commit = self.sub_project.commits.get(default_branch)
+        latest_commit = self.sub_project.commits.get(self.default_branch)
         return latest_commit.id == self.commit_id
 
     def is_on_default_branch(self) -> bool:
-        default_branch = self.sub_project.default_branch
-        return default_branch in self.branches
+        return self.default_branch in self.branches
+
+
+@dataclass
+class LocalSubmodule:
+    """
+    A submodule that is checked with git in its clone in the working tree, without the GitLab API.
+
+    It answers the same questions as Submodule. The answers are as recent as the clone, which has to hold the tags
+    and the branches of its remote.
+    """
+    commit_id: str
+    path_in_project: str
+    url: str
+    error: str = ''
+
+    @classmethod
+    def from_gitmodules(cls, gl, project, path_in_project, url) -> 'LocalSubmodule':
+        """Creates the submodule at the given path of the working tree, which is the current directory.
+
+        Raises:
+            RuntimeError: The submodule is not cloned, or its clone is shallow and so lacks tags and branches.
+        """
+        if not (Path(path_in_project) / '.git').exists():
+            raise RuntimeError("it is not cloned in the working tree")
+        if _git(path_in_project, 'rev-parse', '--is-shallow-repository') == 'true':
+            raise RuntimeError("its clone is shallow, so it lacks tags and branches of its remote")
+        domain, path = _resolve_url(url, project.path_with_namespace)
+        return cls(commit_id=_git('.', 'rev-parse', f'HEAD:{path_in_project}'), path_in_project=path_in_project,
+                   url=f"{_web_root(url, domain) if domain else gl.url}/{path}.git")
+
+    @cached_property
+    def _tags_on_commit(self) -> List[str]:
+        """Names of the tags that point at the commit of the submodule, newest first."""
+        return _git(self.path_in_project, 'tag', '--points-at', self.commit_id, '--sort=-creatordate').splitlines()
+
+    @cached_property
+    def latest_tag(self):
+        name = _git(self.path_in_project, 'for-each-ref', '--sort=-creatordate', '--count=1',
+                    '--format=%(refname:strip=2)', 'refs/tags')
+        return SimpleNamespace(name=name) if name else None
+
+    @cached_property
+    def default_branch(self) -> Optional[str]:
+        try:
+            return _git(self.path_in_project, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').split('/', 1)[1]
+        except RuntimeError:
+            return None
+
+    @cached_property
+    def branches(self) -> List[str]:
+        refs = _git(self.path_in_project, 'for-each-ref', '--contains', self.commit_id,
+                    '--format=%(refname:strip=3)', 'refs/remotes/origin')
+        return [ref for ref in refs.splitlines() if ref != 'HEAD']
+
+    def is_on_tag(self) -> Optional[str]:
+        return self._tags_on_commit[0] if self._tags_on_commit else None
+
+    def is_on_latest_tag(self) -> bool:
+        return self.latest_tag is not None and self.latest_tag.name in self._tags_on_commit
+
+    def is_latest_default_branch(self) -> bool:
+        return _git(self.path_in_project, 'rev-parse', f'refs/remotes/origin/{self.default_branch}') == self.commit_id
+
+    def is_on_default_branch(self) -> bool:
+        return self.default_branch in self.branches
 
 
 class SubmoduleGuardian:
@@ -166,9 +293,10 @@ class SubmoduleGuardian:
     def __init__(self, project_identifier: str, fail_pipeline: bool,
                  always_check: bool, dry_run: bool, allow_tags: bool, only_latest_tag: bool, post_discussion: bool,
                  fix: bool, mr_iid: Optional[str] = None,
-                 branch: Optional[str] = None):
+                 branch: Optional[str] = None, local_clones: bool = False):
         self.project_identifier = project_identifier
         self.branch = branch
+        self.local_clones = local_clones
         self.fail_pipeline = fail_pipeline
         self.post_discussion = post_discussion
         self.always_check = always_check
@@ -285,7 +413,7 @@ class SubmoduleGuardian:
         gl_submodule_link = f"[{submodule.path_in_project}]({submodule.url})"
         status_template = ""
 
-        if not submodule.sub_project.default_branch:
+        if not submodule.default_branch:
             self.resolved = False
             status_template = ":warning: Submodule {submodule_link}: Could not determine default branch."
             console.print(status_template.format(submodule_link=submodule_link), markup=True, highlight=False,
@@ -325,7 +453,7 @@ class SubmoduleGuardian:
         # Priority 2: Up-to-date with latest default branch
         if submodule.is_latest_default_branch():
             status_template = (":white_check_mark: Submodule {submodule_link} is up-to-date with default branch "
-                               f"`{submodule.sub_project.default_branch}`.")
+                               f"`{submodule.default_branch}`.")
             console.print(status_template.format(submodule_link=submodule_link), markup=True, highlight=False,
                           style="good")
             return status_template.format(submodule_link=gl_submodule_link)
@@ -334,7 +462,7 @@ class SubmoduleGuardian:
         if submodule.is_on_default_branch():
             self.resolved = False
             status_template = (":warning: Submodule {submodule_link} is behind its latest default branch "
-                               f"`{submodule.sub_project.default_branch}`.")
+                               f"`{submodule.default_branch}`.")
             console.print(status_template.format(submodule_link=submodule_link), markup=True, highlight=False,
                           style="warning")
             if self.fix:
@@ -345,7 +473,7 @@ class SubmoduleGuardian:
         self.resolved = False
         status_template = (f":x: Submodule {{submodule_link}} is on commit `{submodule.commit_id}` (ref branch "
                            f"name(s): {submodule.branches}), which is not the default branch "
-                           f"`{submodule.sub_project.default_branch}`.")
+                           f"`{submodule.default_branch}`.")
         console.print(status_template.format(submodule_link=submodule_link), markup=True, highlight=False,
                       style="danger")
         return status_template.format(submodule_link=gl_submodule_link)
@@ -364,7 +492,7 @@ class SubmoduleGuardian:
             target = submodule.latest_tag.name
             logger.info(f"Checking out latest tag '{target}' for submodule '{path}'.")
         elif fix_type == 'default_branch':
-            target = submodule.sub_project.default_branch
+            target = submodule.default_branch
             logger.info(f"Checking out latest on default branch '{target}' for submodule '{path}'.")
         else:
             logger.warning(f"Unknown fix type '{fix_type}' or missing information for submodule '{path}'.")
@@ -535,15 +663,24 @@ class SubmoduleGuardian:
     def read_gitmodules(self):
         """
         Reads the .gitmodules file from the project to identify submodules.
+
+        With local clones, the file and the submodules are those of the working tree in the current directory.
         """
 
-        ref = self.branch
-        if not ref:
-            logger.error("No branch specified, cannot read .gitmodules file.")
-            sys.exit(1)
+        if self.local_clones:
+            if not Path('.gitmodules').is_file():
+                logger.error(f"No .gitmodules file in '{Path.cwd()}'. With --local-clones, start submodule-guardian "
+                             "in the root of the working tree of the project.")
+                sys.exit(1)
+            gitmodules_content = Path('.gitmodules').read_text(encoding='utf-8')
+        else:
+            ref = self.branch
+            if not ref:
+                logger.error("No branch specified, cannot read .gitmodules file.")
+                sys.exit(1)
 
-        gitmodules_file = self.project.files.get('.gitmodules', ref=ref)
-        gitmodules_content = gitmodules_file.decode().decode('utf-8')
+            gitmodules_file = self.project.files.get('.gitmodules', ref=ref)
+            gitmodules_content = gitmodules_file.decode().decode('utf-8')
         logger.info("Successfully read .gitmodules file.")
 
         config = configparser.ConfigParser()
@@ -555,8 +692,12 @@ class SubmoduleGuardian:
                 submodule_path = config[section]['path']
                 submodule_url = config[section]['url']
                 try:
-                    submodule = Submodule.from_gitmodules(self.gitlab, self.project, self.branch, submodule_path,
-                                                          submodule_url)
+                    if self.local_clones:
+                        submodule = LocalSubmodule.from_gitmodules(self.gitlab, self.project, submodule_path,
+                                                                   submodule_url)
+                    else:
+                        submodule = Submodule.from_gitmodules(self.gitlab, self.project, self.branch, submodule_path,
+                                                              submodule_url)
                     self.submodules.append(submodule)
                     logger.info(f"Found submodule: {submodule_path}")
                 except Exception as e:
@@ -607,6 +748,9 @@ def parse_args():
                         help='If on tag, only consider the latest tag as up-to-date.')
     parser.add_argument('--fix', action='store_true',
                         help='Automatically checkout submodules to fix warnings (e.g., to latest tag or branch head).')
+    parser.add_argument('--local-clones', action='store_true',
+                        help='Check the submodules with git in their clones in the working tree, instead of through '
+                             'the GitLab API. The clones must hold the tags and branches of their remotes.')
     parser.add_argument('-v', '--verbose', action='store_true', help='Enable INFO level logging.')
     parser.add_argument('-d', '--debug', action='store_true', help='Enable DEBUG level logging.')
     return parser.parse_args()
@@ -665,7 +809,7 @@ def main():
                                      fail_pipeline=args.fail_pipeline, always_check=args.always_check,
                                      dry_run=dry_run, allow_tags=args.allow_tags,
                                      only_latest_tag=args.only_latest_tag, fix=args.fix, mr_iid=mr_iid, branch=branch,
-                                     post_discussion=args.post_discussion)
+                                     post_discussion=args.post_discussion, local_clones=args.local_clones)
         guardian.run()
     except Exception as e:
         logger.exception(f"An unexpected error occurred: {e}")
