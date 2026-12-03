@@ -27,6 +27,7 @@ from posixpath import normpath, join
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, List
+from urllib.parse import urlsplit
 from rich.logging import RichHandler
 from rich.console import Console
 from rich.theme import Theme
@@ -140,6 +141,18 @@ def _resolve_url(url: str, parent_path: str):
     return None, normpath(join(parent_path, rel_path))
 
 
+def _web_root(url: str, domain: str) -> str:
+    """str: The scheme and host of an absolute submodule URL for a link, without user or password.
+
+    An HTTP(S) URL keeps its scheme and port. Any other URL, such as an SSH one, becomes HTTPS on the default port,
+    since its port does not tell the port of the web server.
+    """
+    parts = urlsplit(url)
+    if parts.scheme in ('http', 'https'):
+        return f"{parts.scheme}://{domain}{f':{parts.port}' if parts.port else ''}"
+    return f"https://{domain}"
+
+
 @dataclass
 class Submodule:
     sub_project: Project
@@ -233,7 +246,7 @@ class LocalSubmodule:
             raise RuntimeError("its clone is shallow, so it lacks tags and branches of its remote")
         domain, path = _resolve_url(url, project.path_with_namespace)
         return cls(commit_id=_git('.', 'rev-parse', f'HEAD:{path_in_project}'), path_in_project=path_in_project,
-                   url=f"https://{domain}/{path}.git" if domain else f"{gl.url}/{path}.git")
+                   url=f"{_web_root(url, domain) if domain else gl.url}/{path}.git")
 
     @cached_property
     def _tags_on_commit(self) -> List[str]:

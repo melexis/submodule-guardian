@@ -1087,10 +1087,15 @@ class LocalSubmoduleTest(unittest.TestCase):
         self.assertEqual(submodule.url, 'https://other.example.com/team/sub.git')
 
     def test_from_gitmodules_with_absolute_http_and_ssh_urls(self):
-        for url in ('http://other.example.com/team/sub.git', 'ssh://git@other.example.com:2222/team/sub.git',
-                    'https://other.example.com/team/sub/'):
+        for url, link in (
+                ('http://other.example.com/team/sub.git', 'http://other.example.com/team/sub.git'),
+                ('http://other.example.com:8080/team/sub.git', 'http://other.example.com:8080/team/sub.git'),
+                ('https://other.example.com/team/sub/', 'https://other.example.com/team/sub.git'),
+                ('https://ci:secret@other.example.com:8443/team/sub', 'https://other.example.com:8443/team/sub.git'),
+                ('ssh://git@other.example.com:2222/team/sub.git', 'https://other.example.com/team/sub.git'),
+        ):
             with self.subTest(url=url):
-                self.assertEqual(self.from_gitmodules('libs/sub', url).url, 'https://other.example.com/team/sub.git')
+                self.assertEqual(self.from_gitmodules('libs/sub', url).url, link)
 
     def test_repository_of_the_environment_is_ignored(self):
         """Test that git answers from the clone of the submodule when a git hook points GIT_DIR at the superproject."""
