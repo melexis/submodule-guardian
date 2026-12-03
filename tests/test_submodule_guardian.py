@@ -14,7 +14,7 @@ import requests
 
 from mlx.submodule_guardian.submodule_guardian import (
     DEFAULT_RATE_LIMIT_WAIT, LocalSubmodule, RateLimitedSession, SubmoduleGuardian, Submodule, main,
-    get_current_branch)
+    get_current_branch, git_environment, _resolve_url)
 
 
 def setUpModule():
@@ -622,10 +622,13 @@ class SubmoduleTest(unittest.TestCase):
         mock_submodule_dir = MagicMock()
         mock_submodule_dir.blob_id = 'commit_123'
         self.mock_project.files.get.return_value = mock_submodule_dir
+        self.mock_gitlab.url = 'https://gitlab.example.com'
 
         submodule = Submodule.from_gitmodules(
             self.mock_gitlab, self.mock_project, 'main', 'path/to/sub', 'http://gitlab.example.com/sub/project.git'
         )
+
+        self.mock_gitlab.projects.get.assert_called_once_with('sub/project')
 
         self.assertEqual(submodule.sub_project, self.mock_sub_project)
         self.assertEqual(submodule.commit_id, 'commit_123')
@@ -637,10 +640,13 @@ class SubmoduleTest(unittest.TestCase):
         mock_submodule_dir = MagicMock()
         mock_submodule_dir.blob_id = 'commit_456'
         self.mock_project.files.get.return_value = mock_submodule_dir
+        self.mock_gitlab.url = 'https://gitlab.example.com'
 
         submodule = Submodule.from_gitmodules(
             self.mock_gitlab, self.mock_project, 'main', 'path/to/sub', 'http://gitlab.example.com/sub/project'
         )
+
+        self.mock_gitlab.projects.get.assert_called_once_with('sub/project')
 
         self.assertEqual(submodule.commit_id, 'commit_456')
 
@@ -958,13 +964,31 @@ class SubmoduleTest(unittest.TestCase):
 
 
 def git(directory, *args, date=None):
-    """str: Output of a git command; a commit or tag that it creates gets the given date."""
-    env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
-               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com')
+    """str: Output of a git command in the repository of the directory, not in one that the environment points at,
+    and without the configuration of the user; a commit or tag that it creates gets the given date."""
+    env = dict(git_environment(), GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.com',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.com',
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
     if date:
         env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
     return subprocess.run(['git', '-C', directory, *args], check=True, capture_output=True, text=True,
                           env=env).stdout.strip()
+
+
+class ResolveUrlTest(unittest.TestCase):
+
+    def test_urls(self):
+        for url, expected in (
+                ('../sub.git', (None, 'group/sub')),
+                ('../../other/sub', (None, 'other/sub')),
+                ('https://gitlab.example.com/team/sub.git', ('gitlab.example.com', 'team/sub')),
+                ('http://gitlab.example.com/team/sub/', ('gitlab.example.com', 'team/sub')),
+                ('ssh://git@gitlab.example.com:2222/team/sub.git', ('gitlab.example.com', 'team/sub')),
+                ('ssh://gitlab.example.com/team/sub.git', ('gitlab.example.com', 'team/sub')),
+                ('git@gitlab.example.com:team/sub.git', ('gitlab.example.com', 'team/sub')),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(_resolve_url(url, 'group/project'), expected)
 
 
 # --- LocalSubmodule Class Tests ---
@@ -998,9 +1022,9 @@ class LocalSubmoduleTest(unittest.TestCase):
             git(cls.superproject, 'update-index', '--add', '--cacheinfo', f"160000,{cls.commits['latest tag']},{path}")
         git(cls.superproject, 'commit', '-q', '-m', 'add submodules')
         cls.clone = os.path.join(cls.superproject, 'libs', 'sub')
-        subprocess.run(['git', 'clone', '-q', cls.remote, cls.clone], check=True, capture_output=True)
-        subprocess.run(['git', 'clone', '-q', '--depth', '1', f'file://{cls.remote}',
-                        os.path.join(cls.superproject, 'libs', 'shallow')], check=True, capture_output=True)
+        git(cls.directory.name, 'clone', '-q', cls.remote, cls.clone)
+        git(cls.directory.name, 'clone', '-q', '--depth', '1', f'file://{cls.remote}',
+            os.path.join(cls.superproject, 'libs', 'shallow'))
 
     def submodule(self, commit, path=None):
         """LocalSubmodule: The clone, or the repository at the given path, pinned to the named commit."""
@@ -1061,6 +1085,20 @@ class LocalSubmoduleTest(unittest.TestCase):
     def test_from_gitmodules_with_absolute_url(self):
         submodule = self.from_gitmodules('libs/sub', 'git@other.example.com:team/sub.git')
         self.assertEqual(submodule.url, 'https://other.example.com/team/sub.git')
+
+    def test_from_gitmodules_with_absolute_http_and_ssh_urls(self):
+        for url in ('http://other.example.com/team/sub.git', 'ssh://git@other.example.com:2222/team/sub.git',
+                    'https://other.example.com/team/sub/'):
+            with self.subTest(url=url):
+                self.assertEqual(self.from_gitmodules('libs/sub', url).url, 'https://other.example.com/team/sub.git')
+
+    def test_repository_of_the_environment_is_ignored(self):
+        """Test that git answers from the clone of the submodule when a git hook points GIT_DIR at the superproject."""
+        with patch.dict(os.environ, GIT_DIR=os.path.join(self.superproject, '.git'), GIT_WORK_TREE=self.superproject):
+            submodule = self.submodule('behind')
+            self.assertEqual(submodule.default_branch, 'main')
+            self.assertTrue(submodule.is_on_default_branch())
+            self.assertEqual(self.submodule('latest tag').is_on_tag(), 'v1.5.0')
 
     def test_from_gitmodules_submodule_not_cloned(self):
         with self.assertRaisesRegex(RuntimeError, 'not cloned'):
@@ -1331,6 +1369,22 @@ class SubmoduleGuardianAdditionalTest(unittest.TestCase):
         mock_from_gitmodules.assert_called_once_with(guardian.gitlab, guardian.project, 'path/to/sub1', '../sub1.git')
         guardian.project.files.get.assert_not_called()
         self.assertEqual(guardian.submodules, [mock_from_gitmodules.return_value])
+
+    def test_read_gitmodules_local_clones_outside_the_root(self):
+        """Test that read_gitmodules with local clones stops when the current directory has no .gitmodules."""
+        guardian = self._create_guardian()
+        guardian.local_clones = True
+        previous_directory = os.getcwd()
+
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                os.chdir(directory)
+                with self.assertLogs('submodule-guardian', level='ERROR') as cm, self.assertRaises(SystemExit):
+                    guardian.read_gitmodules()
+            finally:
+                os.chdir(previous_directory)
+
+        self.assertIn('start submodule-guardian in the root of the working tree', cm.output[0])
 
     @patch('mlx.submodule_guardian.submodule_guardian.configparser.ConfigParser')
     @patch('sys.exit')

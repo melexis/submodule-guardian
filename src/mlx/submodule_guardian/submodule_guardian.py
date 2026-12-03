@@ -52,6 +52,9 @@ RATE_LIMIT_STATUS = 429
 MAX_RATE_LIMIT_WAIT = 180
 DEFAULT_RATE_LIMIT_WAIT = 30
 TAGS_PER_PAGE = 100  # the largest page GitLab serves
+GIT_REPOSITORY_VARIABLES = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                            'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_SHALLOW_FILE', 'GIT_PREFIX',
+                            'GIT_IMPLICIT_WORK_TREE')
 
 
 class RateLimitedSession(requests.Session):
@@ -99,8 +102,13 @@ class RateLimitedSession(requests.Session):
             self.total_wait += wait
 
 
+def git_environment() -> dict:
+    """dict: The environment without the variables that point git at a repository, such as those of a git hook."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_REPOSITORY_VARIABLES}
+
+
 def _git(directory: str, *args: str) -> str:
-    """Runs git in the given directory.
+    """Runs git in the repository of the given directory.
 
     Returns:
         str: What the command printed, without surrounding whitespace.
@@ -108,7 +116,7 @@ def _git(directory: str, *args: str) -> str:
     Raises:
         RuntimeError: The command failed; the message holds what git printed.
     """
-    result = subprocess.run(['git', '-C', directory, *args], capture_output=True, text=True)
+    result = subprocess.run(['git', '-C', directory, *args], capture_output=True, text=True, env=git_environment())
     if result.returncode:
         raise RuntimeError(f"'git {' '.join(args)}' failed in '{directory}': {result.stderr.strip()}")
     return result.stdout.strip()
@@ -118,15 +126,17 @@ def _resolve_url(url: str, parent_path: str):
     """Resolves the URL of a submodule as written in .gitmodules.
 
     Args:
-        url (str): The URL, absolute or relative to the parent project.
+        url (str): The URL, absolute (HTTP(S), SSH or scp-like) or relative to the parent project.
         parent_path (str): The path with namespace of the parent project.
 
     Returns:
         tuple: The domain, None for a relative URL, and the path with namespace of the project of the submodule.
     """
     rel_path = url[:-4] if url.endswith('.git') else url
-    if url_match := re.match(r'^(?:https://|git@)([\w\.-]+)(?:\/|:)(.+)', rel_path):
-        return url_match.group(1), url_match.group(2).rstrip('/')
+    url_match = (re.match(r'^(?:https?|ssh|git)://(?:[^@/]+@)?([\w.-]+)(?::\d+)?/(.+)', rel_path)
+                 or re.match(r'^[\w.-]+@([\w.-]+)[:/](.+)', rel_path))
+    if url_match:
+        return url_match.group(1), url_match.group(2).strip('/')
     return None, normpath(join(parent_path, rel_path))
 
 
@@ -645,6 +655,10 @@ class SubmoduleGuardian:
         """
 
         if self.local_clones:
+            if not Path('.gitmodules').is_file():
+                logger.error(f"No .gitmodules file in '{Path.cwd()}'. With --local-clones, start submodule-guardian "
+                             "in the root of the working tree of the project.")
+                sys.exit(1)
             gitmodules_content = Path('.gitmodules').read_text(encoding='utf-8')
         else:
             ref = self.branch

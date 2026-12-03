@@ -161,15 +161,28 @@ Checking Local Clones
 
 By default every question about a submodule is a request to the GitLab API, and the token has to be
 able to read the project of every submodule. With ``--local-clones`` the tool asks git instead, in
-the clones of the submodules in the working tree it is started in: the commit that the project pins,
-the tags on that commit, the latest tag, the default branch of the remote and the branches that hold
-the commit. The API is then only used for the merge request of the project itself, so a token of
-that project is enough.
+the clones of the submodules in the working tree it is started in: the commit that ``HEAD`` of the
+project pins, the tags on that commit, the latest tag, the default branch of the remote and the
+branches that hold the commit. The API is then only used for the merge request of the project
+itself, so a token of that project is enough.
 
-The answers are as recent as the clones. Each submodule has to be cloned with the tags and branches
-of its remote, as ``git submodule update --init --recursive`` does, and fetched recently enough to
-know the latest tag and the tip of the default branch. The tool stops with exit code ``1`` when a
-submodule is not cloned, or when its clone is shallow and so lacks them.
+Start the tool in the root of the working tree, where it finds ``.gitmodules`` and the paths of the
+submodules. It stops with exit code ``1`` when there is no ``.gitmodules`` in the directory it is
+started in.
+
+The answers are as recent as the clones. Each submodule has to be a full clone with the tags and
+branches of its remote, fetched recently enough to know the latest tag and the tip of the default
+branch. The tool stops with exit code ``1`` when a submodule is not cloned, or when its clone is
+shallow and so lacks them. A clone is shallow when:
+
+- ``.gitmodules`` sets ``shallow = true`` for the submodule. Clone it with
+  ``git submodule update --init --recursive --no-recommend-shallow`` instead.
+- the GitLab Runner clones the submodules with a depth. Without ``GIT_SUBMODULE_DEPTH``, the runner
+  uses ``GIT_DEPTH``, the shallow clone depth of the project, for the submodules too. Set
+  ``GIT_SUBMODULE_DEPTH: 0`` in the job to clone them in full.
+
+An existing shallow clone of a submodule becomes a full one with
+``git -C <path> fetch --unshallow --tags origin '+refs/heads/*:refs/remotes/origin/*'``.
 
 
 Local Usage Example
